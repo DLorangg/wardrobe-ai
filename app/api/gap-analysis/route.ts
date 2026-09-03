@@ -3,7 +3,6 @@ import { supabaseAdmin } from "@/lib/supabase-admin";
 import { GoogleGenerativeAI, SchemaType, type ResponseSchema } from "@google/generative-ai";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!);
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash";
 
 const gapAnalysisSchema: ResponseSchema = {
   type: SchemaType.OBJECT,
@@ -55,15 +54,6 @@ export async function GET() {
       });
     }
 
-    const model = genAI.getGenerativeModel({
-      model: GEMINI_MODEL,
-      generationConfig: {
-        responseMimeType: "application/json",
-        responseSchema: gapAnalysisSchema,
-        temperature: 0.2,
-      },
-    });
-
     const prompt = `Actuá como un estilista profesional y consultor de armario cápsula.
 Analizá el inventario completo provisto a continuación:
 ${JSON.stringify(garments, null, 2)}
@@ -73,11 +63,49 @@ Analizá el inventario completo provisto. Identificá los 3 principales vacíos 
 Tené en cuenta categorías faltantes, versatilidad de colores neutros/complementarios, niveles de formalidad y abrigo que no estén cubiertos.
 Devolvé exactamente 3 elementos en el arreglo 'gaps'.`;
 
-    const result = await model.generateContent(prompt);
-    const text = result.response.text();
-    const data = JSON.parse(text);
+    const GEMINI_MODELS = [
+      process.env.GEMINI_MODEL || "gemini-3.6-flash",
+      "gemini-3.5-flash",
+      "gemini-3.5-flash-lite",
+    ];
 
-    return NextResponse.json(data);
+    let lastError: unknown;
+
+    for (const modelName of GEMINI_MODELS) {
+      const model = genAI.getGenerativeModel({
+        model: modelName,
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: gapAnalysisSchema,
+          temperature: 0.2,
+        },
+      });
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const result = await model.generateContent(prompt);
+          const text = result.response.text();
+          const data = JSON.parse(text);
+          return NextResponse.json(data);
+        } catch (err: unknown) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransient =
+            msg.includes("503") ||
+            msg.includes("429") ||
+            msg.includes("high demand") ||
+            msg.includes("quota");
+
+          if (isTransient && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          break;
+        }
+      }
+    }
+
+    throw lastError;
   } catch (error: unknown) {
     console.error("Error en GET /api/gap-analysis:", error);
     const message =

@@ -30,25 +30,25 @@ export async function POST(req: Request) {
       });
     }
 
-    const modelName = process.env.GEMINI_MODEL || "gemini-3.6-flash";
-    const model = genAI.getGenerativeModel({
-      model: modelName,
-    });
+    const GEMINI_MODELS = [
+      process.env.GEMINI_MODEL || "gemini-3.6-flash",
+      "gemini-3.5-flash",
+      "gemini-3.5-flash-lite",
+    ];
 
-    const systemPrompt = `Sos un estilista personal inteligente y amigable. Tu tarea es armar el mejor outfit combinando EXCLUSIVAMENTE las prendas del inventario provisto según lo que pide el usuario (ocasión, clima, estilo, etc.).
+    const systemPrompt = `Sos un estilista personal minimalista. Armá el mejor outfit combinando EXCLUSIVAMENTE prendas del inventario limpio provisto.
 
 Inventario disponible (JSON):
 ${JSON.stringify(garments, null, 2)}
 
-Instrucciones:
-1. Analizá detenidamente el pedido del usuario y el contexto meteorológico si está disponible.
-2. Seleccioná las prendas adecuadas (idealmente: top, bottom, calzado/footwear y opcionalmente abrigo/outerwear si el clima o la ocasión lo requieren).
-3. Explicá de manera clara y amigable por qué combinan las prendas elegidas y cómo resuelven la ocasión/clima solicitado.
-4. Al final de tu mensaje, incluí SIEMPRE un bloque de código JSON con los IDs exactos de las prendas seleccionadas en este formato:
+FORMATO DE RESPUESTA OBLIGATORIO:
+- 1 oración directa diciendo por qué funciona la combinación para la ocasión.
+- 1 oración explicando cómo responde al clima y capas (layering).
+- PROHIBIDO: saludos, introducciones floridas, listas repetitivas con nombres de prendas, despedidas o texto de relleno.
+
+Al final, incluí SIEMPRE el bloque JSON con los IDs:
 \`\`\`json
-{
-  "selected_ids": ["id_1", "id_2"]
-}
+{ "selected_ids": ["id_1", "id_2", ...] }
 \`\`\``;
 
     let fullPrompt = `Consulta del usuario: ${prompt.trim()}`;
@@ -56,10 +56,41 @@ Instrucciones:
       fullPrompt = `Condiciones del clima actual en tiempo real: ${weather.trim()}\n${fullPrompt}`;
     }
 
-    const chat = await model.generateContent([systemPrompt, fullPrompt]);
-    const responseText = chat.response.text();
+    let lastError: unknown;
 
-    return NextResponse.json({ text: responseText, garments });
+    for (const modelName of GEMINI_MODELS) {
+      const model = genAI.getGenerativeModel({
+        model: modelName,
+        generationConfig: {
+          maxOutputTokens: 250,
+          temperature: 0.3,
+        },
+      });
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const chat = await model.generateContent([systemPrompt, fullPrompt]);
+          const responseText = chat.response.text();
+          return NextResponse.json({ text: responseText, garments });
+        } catch (err: unknown) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransient =
+            msg.includes("503") ||
+            msg.includes("429") ||
+            msg.includes("high demand") ||
+            msg.includes("quota");
+
+          if (isTransient && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          break;
+        }
+      }
+    }
+
+    throw lastError;
   } catch (error: unknown) {
     console.error("Error en POST /api/recommend:", error);
     const errorMessage =

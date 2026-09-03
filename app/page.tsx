@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { supabase } from "@/lib/supabase";
+import { useState, useEffect, useRef } from "react";
 import {
   Camera,
+  Image as ImageIcon,
   Sparkles,
   Shirt,
   Loader2,
@@ -18,6 +18,7 @@ import {
   ShoppingBag,
   Plus,
   RotateCw,
+  ChevronDown,
 } from "lucide-react";
 
 export type GarmentFit = "regular" | "oversized" | "slim" | "relaxed";
@@ -41,6 +42,7 @@ export interface WeatherInfo {
   temp: number;
   condition: string;
   icon: string;
+  cityName?: string;
   range8h: string;
   summary: string;
 }
@@ -52,20 +54,14 @@ export interface GapItem {
   unlocked_combinations: string;
 }
 
-/**
- * Traduce códigos WMO de Open-Meteo a descripciones e iconos legibles.
- */
-function getWeatherCondition(code: number): { text: string; icon: string } {
-  if (code === 0) return { text: "Despejado", icon: "☀️" };
-  if (code <= 3) return { text: "Parcialmente nublado", icon: "⛅" };
-  if (code <= 48) return { text: "Neblina", icon: "🌫️" };
-  if (code <= 57) return { text: "Llovizna", icon: "🌦️" };
-  if (code <= 67) return { text: "Lluvia", icon: "🌧️" };
-  if (code <= 77) return { text: "Nieve", icon: "❄️" };
-  if (code <= 82) return { text: "Chubascos", icon: "🌧️" };
-  if (code >= 95) return { text: "Tormenta eléctrica", icon: "⛈️" };
-  return { text: "Templado", icon: "🌤️" };
+export interface UploadQueueState {
+  total: number;
+  completed: number;
+  failed: number;
+  currentFileNames: string[];
 }
+
+
 
 /**
  * Comprime imágenes en el cliente antes de enviarlas al servidor.
@@ -133,13 +129,18 @@ async function compressImage(file: File, maxDimension = 1200, quality = 0.8): Pr
 
 export default function Home() {
   const [tab, setTab] = useState<"upload" | "chat">("chat");
-  const [loadingUpload, setLoadingUpload] = useState(false);
+  const [isInitialLoading, setIsInitialLoading] = useState(true);
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueState | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const [loadingRecommend, setLoadingRecommend] = useState(false);
   const [inventory, setInventory] = useState<Garment[]>([]);
   const [prompt, setPrompt] = useState("");
   const [chatResponse, setChatResponse] = useState<string | null>(null);
   const [selectedGarments, setSelectedGarments] = useState<Garment[]>([]);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
+
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
 
   // Módulo 1: Edición y Modal
   const [editingGarment, setEditingGarment] = useState<Garment | null>(null);
@@ -163,33 +164,38 @@ export default function Home() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deletingGarment, setDeletingGarment] = useState(false);
 
-  // Módulo 2: Clima Open-Meteo
+  // Módulo 2: Clima Open-Meteo & Ubicación
   const [weatherInfo, setWeatherInfo] = useState<WeatherInfo | null>(null);
   const [loadingWeather, setLoadingWeather] = useState(false);
+  const [showCitySelector, setShowCitySelector] = useState(false);
+  const [cityQuery, setCityQuery] = useState("");
 
   // Módulo 3: Gap Analysis
   const [loadingGap, setLoadingGap] = useState(false);
   const [gapResults, setGapResults] = useState<GapItem[] | null>(null);
 
+  // Carga robusta del inventario vía endpoint seguro /api/garments
   useEffect(() => {
     let ignore = false;
+
     async function loadInventory() {
       try {
-        const { data, error } = await supabase
-          .from("garments")
-          .select("*")
-          .order("created_at", { ascending: false });
+        const res = await fetch("/api/garments");
+        const data = await res.json();
 
-        if (error) {
-          console.error("Error al cargar inventario:", error.message);
-          return;
+        if (!ignore && data.success && Array.isArray(data.garments)) {
+          setInventory(data.garments);
         }
-
-        if (!ignore && data) {
-          setInventory(data as Garment[]);
+      } catch (err: unknown) {
+        if (!ignore) {
+          console.error("Error al cargar inventario:", err);
+          const message = err instanceof Error ? err.message : "Error al cargar prendas.";
+          setFeedback({ type: "error", message });
         }
-      } catch (err) {
-        console.error("Error inesperado al cargar inventario:", err);
+      } finally {
+        if (!ignore) {
+          setIsInitialLoading(false);
+        }
       }
     }
 
@@ -199,17 +205,31 @@ export default function Home() {
     };
   }, []);
 
-  // Detección meteorológica inicial si los permisos fueron concedidos previamente
+  // Carga inicial del clima: lee la última ciudad guardada o usa Buenos Aires
   useEffect(() => {
-    if (typeof window !== "undefined" && "geolocation" in navigator) {
-      navigator.permissions?.query({ name: "geolocation" }).then((perm) => {
-        if (perm.state === "granted") {
-          fetchLocalWeather();
+    let ignore = false;
+
+    async function loadInitialWeather() {
+      const savedCity =
+        typeof window !== "undefined"
+          ? localStorage.getItem("wardrobe_city") || "Buenos Aires"
+          : "Buenos Aires";
+
+      try {
+        const res = await fetch(`/api/weather?city=${encodeURIComponent(savedCity)}`);
+        const data = await res.json();
+        if (!ignore && data && !data.error) {
+          setWeatherInfo(data);
         }
-      }).catch(() => {
-        // Fallback silencioso
-      });
+      } catch {
+        // Fallback silencioso en carga inicial
+      }
     }
+
+    loadInitialWeather();
+    return () => {
+      ignore = true;
+    };
   }, []);
 
   // =========================================
@@ -365,69 +385,79 @@ export default function Home() {
   }
 
   // =========================================
-  // MÓDULO 2: CLIMA AUTOMÁTICO (Open-Meteo)
+  // MÓDULO 2: CLIMA Y UBICACIÓN (API + GPS / CIUDAD)
   // =========================================
 
-  function fetchLocalWeather() {
-    if (!("geolocation" in navigator)) {
-      setFeedback({
-        type: "error",
-        message: "Tu navegador no soporta geolocalización.",
-      });
-      return;
-    }
-
+  async function fetchWeather(options?: {
+    city?: string;
+    lat?: number;
+    lon?: number;
+    silent?: boolean;
+  }) {
     setLoadingWeather(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        try {
-          const { latitude: lat, longitude: lon } = pos.coords;
-          const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code&hourly=temperature_2m&timezone=auto&forecast_days=1`;
+    try {
+      const params = new URLSearchParams();
+      if (options?.lat !== undefined && options?.lon !== undefined) {
+        params.set("lat", options.lat.toString());
+        params.set("lon", options.lon.toString());
+      } else if (options?.city) {
+        params.set("city", options.city);
+      } else {
+        const saved =
+          typeof window !== "undefined"
+            ? localStorage.getItem("wardrobe_city") || "Buenos Aires"
+            : "Buenos Aires";
+        params.set("city", saved);
+      }
 
-          const res = await fetch(url);
-          if (!res.ok) throw new Error("No se pudo obtener el pronóstico.");
+      const res = await fetch(`/api/weather?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || "No se pudo obtener el clima.");
+      }
 
-          const data = await res.json();
-          const currentTemp = Math.round(data.current?.temperature_2m ?? 20);
-          const weatherCode = data.current?.weather_code ?? 0;
-          const cond = getWeatherCondition(weatherCode);
+      setWeatherInfo(data);
+      if (data.cityName && typeof window !== "undefined") {
+        localStorage.setItem("wardrobe_city", data.cityName);
+      }
+      setShowCitySelector(false);
+      setCityQuery("");
 
-          const times: string[] = data.hourly?.time || [];
-          const temps: number[] = data.hourly?.temperature_2m || [];
-          const nowPrefix = (data.current?.time || "").slice(0, 13);
-          let currIdx = times.findIndex((t) => t.startsWith(nowPrefix));
-          if (currIdx === -1) currIdx = 0;
-
-          const next8Temps = temps.slice(currIdx, currIdx + 8);
-          const min8 = Math.round(Math.min(...(next8Temps.length ? next8Temps : [currentTemp])));
-          const max8 = Math.round(Math.max(...(next8Temps.length ? next8Temps : [currentTemp])));
-
-          const range8h = `Próximas 8h: ${min8}°C a ${max8}°C`;
-          const summary = `Actual: ${currentTemp}°C (${cond.text}) | ${range8h}`;
-
-          setWeatherInfo({
-            temp: currentTemp,
-            condition: cond.text,
-            icon: cond.icon,
-            range8h,
-            summary,
-          });
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : "Error al consultar el clima.";
-          setFeedback({ type: "error", message });
-        } finally {
-          setLoadingWeather(false);
-        }
-      },
-      (geoErr) => {
-        setLoadingWeather(false);
+      if (!options?.silent) {
         setFeedback({
-          type: "error",
-          message: `Ubicación no disponible (${geoErr.message}).`,
+          type: "success",
+          message: `Clima actualizado para ${data.cityName || "tu zona"}.`,
         });
-      },
-      { timeout: 10000 }
-    );
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error al obtener el clima.";
+      if (!options?.silent) {
+        setFeedback({ type: "error", message });
+      }
+    } finally {
+      setLoadingWeather(false);
+    }
+  }
+
+  function handleWeatherButtonClick() {
+    // Si estamos en un navegador seguro con GPS habilitado, intentar GPS
+    if (typeof window !== "undefined" && window.isSecureContext && "geolocation" in navigator) {
+      setLoadingWeather(true);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          fetchWeather({ lat: pos.coords.latitude, lon: pos.coords.longitude });
+        },
+        () => {
+          // Si el usuario rechazó el permiso o falló, abrir selector de ciudad
+          setShowCitySelector(true);
+          setLoadingWeather(false);
+        },
+        { timeout: 5000 }
+      );
+    } else {
+      // En móvil vía HTTP local (sin HTTPS), alternar directamente el selector de ciudad
+      setShowCitySelector((prev) => !prev);
+    }
   }
 
   // =========================================
@@ -455,44 +485,119 @@ export default function Home() {
   }
 
   // =========================================
-  // SUBIDA Y CONSULTA A GEMINI
+  // SUBIDA POR LOTES CON COLA Y CONCURRENCIA CONTROLADA (MÁX 2)
   // =========================================
 
-  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const originalFile = e.target.files?.[0];
-    if (!originalFile) return;
+  async function handleBatchFiles(filesInput: FileList | File[]) {
+    const rawFiles = Array.from(filesInput).filter((f) => f.type.startsWith("image/"));
+    if (rawFiles.length === 0) {
+      setFeedback({
+        type: "error",
+        message: "Por favor selecciona archivos de imagen válidos.",
+      });
+      return;
+    }
 
-    setLoadingUpload(true);
+    const total = rawFiles.length;
+    let completedCount = 0;
+    let failedCount = 0;
+
+    // Inicializar estado de la cola
+    setUploadQueue({
+      total,
+      completed: 0,
+      failed: 0,
+      currentFileNames: [],
+    });
     setFeedback(null);
 
-    try {
-      const fileToUpload = await compressImage(originalFile);
+    let nextIndex = 0;
+    const CONCURRENCY = 2; // Límite de 2 llamadas simultáneas para respetar cuota Gemini Free Tier (15 RPM)
 
-      const formData = new FormData();
-      formData.append("file", fileToUpload);
+    async function worker() {
+      while (nextIndex < rawFiles.length) {
+        const file = rawFiles[nextIndex++];
+        if (!file) break;
 
-      const res = await fetch("/api/upload", {
-        method: "POST",
-        body: formData,
-      });
+        const displayName = file.name.length > 20 ? file.name.slice(0, 17) + "..." : file.name;
 
-      const data = await res.json();
+        // Registrar archivo en proceso
+        setUploadQueue((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentFileNames: [...prev.currentFileNames, displayName].slice(-2),
+              }
+            : null
+        );
 
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || "No se pudo clasificar la prenda.");
+        try {
+          // 1. Compresión en el cliente
+          const compressedFile = await compressImage(file);
+
+          // 2. Envío a /api/upload
+          const formData = new FormData();
+          formData.append("file", compressedFile);
+
+          const res = await fetch("/api/upload", {
+            method: "POST",
+            body: formData,
+          });
+
+          const data = await res.json();
+          if (!res.ok || !data.success || !data.garment) {
+            throw new Error(data.error || `Error al procesar ${file.name}`);
+          }
+
+          // 3. Inserción inmediata en el inventario (tiempo real sin esperar lote completo)
+          setInventory((prev) => [data.garment, ...prev]);
+          completedCount++;
+        } catch (err: unknown) {
+          console.error(`Error procesando prenda (${file.name}):`, err);
+          failedCount++;
+        } finally {
+          setUploadQueue((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completed: completedCount,
+                  failed: failedCount,
+                  currentFileNames: prev.currentFileNames.filter((name) => name !== displayName),
+                }
+              : null
+          );
+
+          // Pequeña pausa de amortiguación para espaciar ráfagas en la API
+          await new Promise((r) => setTimeout(r, 600));
+        }
       }
+    }
 
-      setInventory((prev) => [data.garment, ...prev]);
+    // Lanzar hasta 2 workers concurrentes
+    const workerCount = Math.min(CONCURRENCY, rawFiles.length);
+    const workers = Array.from({ length: workerCount }, () => worker());
+    await Promise.all(workers);
+
+    // Finalizar cola y emitir feedback consolidado
+    setUploadQueue(null);
+
+    if (failedCount > 0) {
+      setFeedback({
+        type: failedCount === total ? "error" : "success",
+        message:
+          failedCount === total
+            ? `No se pudo procesar ninguna de las ${total} prendas seleccionadas.`
+            : `Lote completado: ${completedCount} ${
+                completedCount === 1 ? "prenda agregada" : "prendas agregadas"
+              } (${failedCount} con error).`,
+      });
+    } else {
       setFeedback({
         type: "success",
-        message: `¡Guardado! ${data.garment.subcategory} (${data.garment.color_primary}).`,
+        message: `¡Lote completado! ${completedCount} ${
+          completedCount === 1 ? "prenda agregada" : "prendas agregadas"
+        } con éxito.`,
       });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Error al subir la prenda.";
-      setFeedback({ type: "error", message });
-    } finally {
-      setLoadingUpload(false);
-      e.target.value = "";
     }
   }
 
@@ -539,7 +644,18 @@ export default function Home() {
         }
       }
 
-      setChatResponse(responseText.replace(/```json[\s\S]*?```/g, "").trim());
+      // Limpieza exhaustiva de markdown residual y compresión de saltos de línea
+      const cleaned = responseText
+        .replace(/```json[\s\S]*?```/g, "")
+        .replace(/```[\s\S]*?```/g, "")
+        .replace(/^#{1,6}\s+/gm, "")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/\*([^*]+)\*/g, "$1")
+        .replace(/^[-*•]\s+/gm, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+
+      setChatResponse(cleaned);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error al obtener recomendación.";
       setFeedback({ type: "error", message });
@@ -591,10 +707,44 @@ export default function Home() {
         >
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
           <span className="font-medium text-[11px] text-zinc-200">
-            {inventory.length} {inventory.length === 1 ? "prenda" : "prendas"}
+            {isInitialLoading
+              ? "Cargando..."
+              : `${inventory.length} ${inventory.length === 1 ? "prenda" : "prendas"}`}
           </span>
         </div>
       </header>
+
+      {/* Selector de Pestañas Superior (Garantiza acceso táctil fluido e inmediato en móvil) */}
+      <div className="px-4 pt-3 pb-1">
+        <div className="grid grid-cols-2 gap-1 bg-zinc-950 p-1 rounded-2xl border border-zinc-800/90 shadow-inner">
+          <button
+            type="button"
+            onClick={() => setTab("chat")}
+            className={`flex items-center justify-center gap-2 py-2 px-3 rounded-xl text-xs font-semibold transition-all active:scale-95 cursor-pointer touch-manipulation ${
+              tab === "chat"
+                ? "bg-white text-black shadow-xs"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Outfit</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("upload")}
+            className={`flex items-center justify-center gap-2 py-2 px-3 rounded-xl text-xs font-semibold transition-all active:scale-95 cursor-pointer touch-manipulation ${
+              tab === "upload"
+                ? "bg-white text-black shadow-xs"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Shirt className="w-3.5 h-3.5" />
+            <span>
+              Armario {isInitialLoading ? "" : `(${inventory.length})`}
+            </span>
+          </button>
+        </div>
+      </div>
 
       {/* Notificaciones de Feedback */}
       {feedback && (
@@ -624,38 +774,124 @@ export default function Home() {
       <div className="flex-1 p-4 overflow-y-auto">
         {tab === "upload" ? (
           <div className="flex flex-col gap-4">
-            {/* Zona de subida */}
-            <label className="border border-dashed border-zinc-800 hover:border-zinc-700 bg-zinc-950/60 hover:bg-zinc-900/30 rounded-2xl p-6 flex flex-col items-center justify-center cursor-pointer transition-all duration-200 group active:scale-[0.99]">
-              {loadingUpload ? (
-                <div className="flex flex-col items-center gap-2 text-center">
-                  <Loader2 className="w-7 h-7 animate-spin text-zinc-300" />
-                  <span className="text-xs font-medium text-zinc-200">Analizando con Gemini...</span>
-                  <span className="text-[10px] text-zinc-500">
-                    Comprimiendo y extrayendo corte, formalidad y abrigo
-                  </span>
+            {/* Zona de subida con drag & drop y selección múltiple */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                  handleBatchFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`border border-dashed rounded-2xl p-5 flex flex-col items-center justify-center transition-all duration-200 ${
+                isDragging
+                  ? "border-white bg-zinc-900/60 scale-[1.01]"
+                  : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+              }`}
+            >
+              {uploadQueue ? (
+                <div className="flex flex-col items-center gap-3 text-center py-2 w-full">
+                  <div className="flex items-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin text-white shrink-0" />
+                    <span className="text-xs font-semibold text-zinc-100">
+                      Procesando {uploadQueue.completed + uploadQueue.failed} de {uploadQueue.total} prendas...
+                    </span>
+                  </div>
+
+                  <div className="w-full max-w-xs bg-zinc-900 rounded-full h-2 overflow-hidden border border-zinc-800">
+                    <div
+                      className="bg-white h-full transition-all duration-300 rounded-full"
+                      style={{
+                        width: `${Math.round(
+                          ((uploadQueue.completed + uploadQueue.failed) / uploadQueue.total) * 100
+                        )}%`,
+                      }}
+                    />
+                  </div>
+
+                  <div className="flex flex-col items-center gap-0.5">
+                    <span className="text-[10px] text-zinc-400">
+                      {uploadQueue.currentFileNames.length > 0
+                        ? `Analizando: ${uploadQueue.currentFileNames.join(", ")}`
+                        : "Comprimiendo y extrayendo corte, formalidad y abrigo"}
+                    </span>
+                    <span className="text-[9px] text-zinc-600">
+                      Concurrencia controlada (máx 2 en simultáneo - Gemini Free Tier)
+                    </span>
+                  </div>
                 </div>
               ) : (
-                <>
-                  <div className="w-11 h-11 rounded-xl bg-zinc-900 border border-zinc-800/80 flex items-center justify-center mb-2.5 group-hover:border-zinc-700 transition-colors">
-                    <Camera className="w-5 h-5 text-zinc-400 group-hover:text-zinc-200 transition-colors" />
+                <div className="flex flex-col items-center text-center w-full">
+                  <div className="w-11 h-11 rounded-xl bg-zinc-900 border border-zinc-800/80 flex items-center justify-center mb-2.5">
+                    <Camera className="w-5 h-5 text-zinc-400" />
                   </div>
                   <span className="text-xs font-semibold text-zinc-200">
-                    Capturar o subir prenda
+                    Agregar prendas a tu armario
                   </span>
-                  <span className="text-[10px] text-zinc-500 text-center mt-0.5">
-                    Clasificación automática de color, calce, ocasión y abrigo
+                  <span className="text-[10px] text-zinc-500 mt-0.5 max-w-xs">
+                    Seleccioná o arrastrá múltiples fotos juntas (10, 20 o más). Gemini las clasificará automáticamente.
                   </span>
-                </>
+
+                  {/* Botones de acción directa */}
+                  <div className="grid grid-cols-2 gap-2.5 w-full mt-4">
+                    <button
+                      type="button"
+                      onClick={() => galleryInputRef.current?.click()}
+                      className="bg-white hover:bg-zinc-200 active:scale-95 text-black py-2.5 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition cursor-pointer shadow-xs touch-manipulation"
+                    >
+                      <ImageIcon className="w-4 h-4" />
+                      Galería / Archivos
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => cameraInputRef.current?.click()}
+                      className="bg-zinc-900 hover:bg-zinc-800 active:scale-95 text-zinc-200 border border-zinc-800 py-2.5 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition cursor-pointer touch-manipulation"
+                    >
+                      <Camera className="w-4 h-4 text-emerald-400" />
+                      Tomar foto
+                    </button>
+                  </div>
+                </div>
               )}
+
+              {/* Input para Galería / Archivos con selección múltiple */}
               <input
+                ref={galleryInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                disabled={!!uploadQueue}
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    handleBatchFiles(e.target.files);
+                    e.target.value = "";
+                  }
+                }}
+              />
+
+              {/* Input para Cámara directa */}
+              <input
+                ref={cameraInputRef}
                 type="file"
                 accept="image/*"
                 capture="environment"
                 className="hidden"
-                disabled={loadingUpload}
-                onChange={handleFileUpload}
+                disabled={!!uploadQueue}
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    handleBatchFiles(e.target.files);
+                    e.target.value = "";
+                  }
+                }}
               />
-            </label>
+            </div>
 
             {/* Módulo 3: Botón de Gap Analysis "¿Qué comprar?" */}
             <div className="bg-gradient-to-b from-zinc-900/70 to-zinc-950 border border-zinc-800/80 rounded-2xl p-3.5 flex flex-col gap-2.5 shadow-xs">
@@ -728,17 +964,28 @@ export default function Home() {
             <div>
               <div className="flex justify-between items-center mb-2.5 px-0.5">
                 <h2 className="text-[10px] uppercase tracking-widest text-zinc-500 font-bold">
-                  Catálogo ({inventory.length})
+                  Catálogo {isInitialLoading ? "" : `(${inventory.length})`}
                 </h2>
                 <span className="text-[10px] text-zinc-600">
                   Tocá para editar o lavar
                 </span>
               </div>
 
-              {inventory.length === 0 ? (
+              {isInitialLoading ? (
+                <div className="grid grid-cols-3 gap-2">
+                  {[1, 2, 3, 4, 5, 6].map((idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-2xl border border-zinc-800/60 bg-zinc-950 aspect-square flex flex-col items-center justify-center animate-pulse"
+                    >
+                      <Shirt className="w-5 h-5 text-zinc-800" />
+                    </div>
+                  ))}
+                </div>
+              ) : inventory.length === 0 ? (
                 <div className="p-8 text-center text-zinc-500 text-xs border border-zinc-900 rounded-2xl bg-zinc-950/40">
                   <Shirt className="w-8 h-8 mx-auto mb-2 opacity-30 text-zinc-400" />
-                  No hay prendas registradas. Capturá tu primera foto.
+                  No hay prendas registradas. Agregá tu primera foto.
                 </div>
               ) : (
                 <div className="grid grid-cols-3 gap-2">
@@ -800,53 +1047,163 @@ export default function Home() {
           </div>
         ) : (
           <div className="flex flex-col gap-4">
-            {/* Módulo 2: Widget de Clima Open-Meteo */}
-            <div className="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3.5 flex items-center justify-between gap-3 text-xs shadow-xs">
-              <div className="flex items-center gap-3 flex-1 min-w-0">
-                <span className="text-2xl shrink-0">
-                  {weatherInfo ? weatherInfo.icon : "🌤️"}
-                </span>
-                <div className="min-w-0 flex-1">
-                  {weatherInfo ? (
-                    <>
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-zinc-100">
-                          {weatherInfo.temp}°C
-                        </span>
-                        <span className="text-zinc-400 text-[11px]">
-                          {weatherInfo.condition}
-                        </span>
-                      </div>
-                      <p className="text-[10px] text-zinc-500 truncate mt-0.5">
-                        {weatherInfo.range8h}
-                      </p>
-                    </>
-                  ) : (
-                    <>
-                      <p className="font-medium text-zinc-200">Clima para tu outfit</p>
-                      <p className="text-[10px] text-zinc-500">
-                        Adaptar la sugerencia según el clima de hoy
-                      </p>
-                    </>
-                  )}
+            {/* Módulo 2: Widget de Clima Interactivo (GPS + Selector de Ciudad para móvil) */}
+            <div className="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3.5 flex flex-col gap-3 text-xs shadow-xs">
+              <div className="flex items-center justify-between gap-3">
+                <div
+                  onClick={() => setShowCitySelector((prev) => !prev)}
+                  className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer group"
+                >
+                  <span className="text-2xl shrink-0 group-hover:scale-110 transition-transform">
+                    {weatherInfo ? weatherInfo.icon : "🌤️"}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    {weatherInfo ? (
+                      <>
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-zinc-100 text-sm">
+                            {weatherInfo.temp}°C
+                          </span>
+                          <span className="text-zinc-400 text-[11px] truncate">
+                            {weatherInfo.condition}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <p className="text-[10px] text-zinc-500 truncate">
+                            {weatherInfo.cityName || "Ubicación actual"}
+                          </p>
+                          <span className="text-[9px] text-zinc-600 group-hover:text-zinc-400 flex items-center">
+                            (cambiar)
+                          </span>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p className="font-medium text-zinc-200">Clima para tu outfit</p>
+                        <p className="text-[10px] text-zinc-500">
+                          Adaptar la sugerencia según el clima de hoy
+                        </p>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleWeatherButtonClick}
+                    disabled={loadingWeather}
+                    title="Actualizar o cambiar ciudad"
+                    className="shrink-0 bg-zinc-900 hover:bg-zinc-800 active:scale-95 text-zinc-200 border border-zinc-800/80 text-[11px] px-3 py-2 rounded-xl flex items-center gap-1.5 transition cursor-pointer touch-manipulation"
+                  >
+                    {loadingWeather ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : weatherInfo ? (
+                      <RotateCw className="w-3.5 h-3.5 text-zinc-400" />
+                    ) : (
+                      <MapPin className="w-3.5 h-3.5 text-emerald-400" />
+                    )}
+                    <span>{weatherInfo ? "Actualizar" : "Obtener clima"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowCitySelector((prev) => !prev)}
+                    className="shrink-0 p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 active:scale-95 text-zinc-400 hover:text-zinc-200 border border-zinc-800/80 transition cursor-pointer touch-manipulation"
+                    title="Elegir ciudad"
+                  >
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        showCitySelector ? "rotate-180" : ""
+                      }`}
+                    />
+                  </button>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={fetchLocalWeather}
-                disabled={loadingWeather}
-                className="shrink-0 bg-zinc-900 hover:bg-zinc-800 active:scale-95 text-zinc-200 border border-zinc-800/80 text-[11px] px-3 py-1.5 rounded-xl flex items-center gap-1.5 transition cursor-pointer"
-              >
-                {loadingWeather ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : weatherInfo ? (
-                  <RotateCw className="w-3 h-3 text-zinc-400" />
-                ) : (
-                  <MapPin className="w-3 h-3 text-emerald-400" />
-                )}
-                {weatherInfo ? "Actualizar" : "Usar clima"}
-              </button>
+              {/* Rango de 8 horas si hay clima */}
+              {weatherInfo && !showCitySelector && (
+                <div className="pt-2 border-t border-zinc-900 flex justify-between items-center text-[10px] text-zinc-500">
+                  <span>{weatherInfo.range8h}</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowCitySelector(true)}
+                    className="text-zinc-400 hover:text-zinc-200 underline cursor-pointer"
+                  >
+                    Cambiar ciudad
+                  </button>
+                </div>
+              )}
+
+              {/* Desplegable de selección de ciudad (Perfecto para móvil sin GPS / LAN) */}
+              {showCitySelector && (
+                <div className="pt-3 border-t border-zinc-800/80 flex flex-col gap-2.5 animate-in fade-in duration-200">
+                  <div className="flex justify-between items-center">
+                    <span className="text-[10px] uppercase tracking-widest text-zinc-400 font-bold">
+                      Seleccionar Ciudad
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowCitySelector(false)}
+                      className="text-[10px] text-zinc-500 hover:text-zinc-300 cursor-pointer"
+                    >
+                      Cerrar
+                    </button>
+                  </div>
+
+                  {/* Input de búsqueda libre */}
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (cityQuery.trim()) {
+                        fetchWeather({ city: cityQuery.trim() });
+                      }
+                    }}
+                    className="flex gap-1.5"
+                  >
+                    <div className="relative flex-1">
+                      <input
+                        type="text"
+                        value={cityQuery}
+                        onChange={(e) => setCityQuery(e.target.value)}
+                        placeholder="Ej: Buenos Aires, Córdoba, Madrid..."
+                        className="w-full bg-black border border-zinc-800 rounded-xl px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-600"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={loadingWeather || !cityQuery.trim()}
+                      className="bg-white text-black px-3 py-1.5 rounded-xl text-xs font-semibold hover:bg-zinc-200 active:scale-95 disabled:opacity-40 transition cursor-pointer shrink-0"
+                    >
+                      Buscar
+                    </button>
+                  </form>
+
+                  {/* Ciudades frecuentes / rápidas */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      "Buenos Aires",
+                      "Córdoba",
+                      "Rosario",
+                      "Mendoza",
+                      "Montevideo",
+                      "Santiago",
+                      "Madrid",
+                      "Barcelona",
+                    ].map((city) => (
+                      <button
+                        key={city}
+                        type="button"
+                        onClick={() => fetchWeather({ city })}
+                        disabled={loadingWeather}
+                        className="text-[10px] px-2.5 py-1 rounded-full bg-black border border-zinc-800 text-zinc-300 hover:bg-zinc-900 active:scale-95 transition cursor-pointer touch-manipulation"
+                      >
+                        {city}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Formulario de consulta al estilista */}
@@ -900,52 +1257,59 @@ export default function Home() {
               ))}
             </div>
 
-            {/* Respuesta del estilista */}
-            {chatResponse && (
-              <div className="bg-zinc-950 border border-zinc-800/80 p-4 rounded-2xl text-xs leading-relaxed whitespace-pre-line text-zinc-200 shadow-xs">
-                <div className="flex items-center gap-2 mb-2.5 pb-2 border-b border-zinc-800/80 text-zinc-400 text-xs font-semibold">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-                  Propuesta del Estilista
-                </div>
-                {chatResponse}
-              </div>
-            )}
-
-            {/* Prendas sugeridas del outfit */}
-            {selectedGarments.length > 0 && (
-              <div>
-                <h3 className="text-[10px] uppercase tracking-widest text-zinc-500 font-bold mb-2 flex items-center gap-1.5 px-0.5">
-                  <Tag className="w-3 h-3 text-emerald-400" />
-                  Prendas del Outfit Sugerido
-                </h3>
-                <div className="grid grid-cols-2 gap-2">
-                  {selectedGarments.map((item) => (
-                    <div
-                      key={item.id}
-                      className="rounded-2xl overflow-hidden border border-zinc-800/80 bg-zinc-950 flex flex-col shadow-xs"
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={item.image_url}
-                        alt={item.subcategory}
-                        className="object-cover w-full aspect-square"
-                        loading="lazy"
-                      />
-                      <div className="p-3 flex-1 flex flex-col justify-between">
-                        <div>
-                          <p className="text-xs font-semibold text-zinc-100">{item.subcategory}</p>
-                          <p className="text-[10px] text-zinc-400 capitalize mt-0.5">
-                            {item.color_primary}
-                            {item.fit ? ` · ${item.fit}` : ""}
-                          </p>
-                        </div>
-                        <span className="mt-2.5 inline-block text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full bg-zinc-900 border border-zinc-800 text-zinc-400 w-fit">
-                          {item.category}
-                        </span>
-                      </div>
+            {/* Veredicto del Estilista y Prendas Seleccionadas */}
+            {(chatResponse || selectedGarments.length > 0) && (
+              <div className="flex flex-col gap-3">
+                {/* Veredicto conciso con tipografía nítida */}
+                {chatResponse && (
+                  <div className="bg-zinc-950 border border-zinc-800/80 p-4 rounded-2xl shadow-xs">
+                    <div className="flex items-center gap-2 mb-2.5 pb-2 border-b border-zinc-800/80 text-zinc-400 text-xs font-semibold">
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Veredicto del Estilista</span>
                     </div>
-                  ))}
-                </div>
+                    <p className="text-sm text-zinc-300 leading-relaxed font-normal whitespace-pre-line">
+                      {chatResponse}
+                    </p>
+                  </div>
+                )}
+
+                {/* Prendas sugeridas del outfit inmediatamente debajo */}
+                {selectedGarments.length > 0 && (
+                  <div>
+                    <h3 className="text-[10px] uppercase tracking-widest text-zinc-500 font-bold mb-2 flex items-center gap-1.5 px-0.5">
+                      <Tag className="w-3 h-3 text-emerald-400" />
+                      Prendas del Outfit ({selectedGarments.length})
+                    </h3>
+                    <div className="grid grid-cols-2 gap-2">
+                      {selectedGarments.map((item) => (
+                        <div
+                          key={item.id}
+                          className="rounded-2xl overflow-hidden border border-zinc-800/80 bg-zinc-950 flex flex-col shadow-xs"
+                        >
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={item.image_url}
+                            alt={item.subcategory}
+                            className="object-cover w-full aspect-square"
+                            loading="lazy"
+                          />
+                          <div className="p-3 flex-1 flex flex-col justify-between">
+                            <div>
+                              <p className="text-xs font-semibold text-zinc-100">{item.subcategory}</p>
+                              <p className="text-[10px] text-zinc-400 capitalize mt-0.5">
+                                {item.color_primary}
+                                {item.fit ? ` · ${item.fit}` : ""}
+                              </p>
+                            </div>
+                            <span className="mt-2.5 inline-block text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full bg-zinc-900 border border-zinc-800 text-zinc-400 w-fit">
+                              {item.category}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1250,25 +1614,77 @@ export default function Home() {
         </div>
       )}
 
-      {/* Barra de navegación inferior (Frosted Glass) */}
-      <nav className="fixed bottom-0 max-w-md w-full border-t border-zinc-900 bg-black/80 backdrop-blur-md flex justify-around p-3 z-30">
+      {/* Panel Flotante de Progreso de Cola de Subida */}
+      {uploadQueue && uploadQueue.total > 0 && (
+        <div className="fixed bottom-22 inset-x-4 max-w-md mx-auto z-40 animate-in fade-in slide-in-from-bottom-3 duration-200">
+          <div className="bg-zinc-950/95 border border-zinc-800/90 rounded-2xl p-3.5 shadow-2xl backdrop-blur-md flex flex-col gap-2">
+            <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-white shrink-0" />
+                <span className="font-semibold text-zinc-100">
+                  Subiendo lote: {uploadQueue.completed + uploadQueue.failed} de {uploadQueue.total} prendas
+                </span>
+              </div>
+              <span className="font-mono text-xs font-bold text-zinc-200">
+                {Math.round(((uploadQueue.completed + uploadQueue.failed) / uploadQueue.total) * 100)}%
+              </span>
+            </div>
+
+            {/* Barra de progreso visual */}
+            <div className="w-full bg-zinc-900 rounded-full h-1.5 overflow-hidden">
+              <div
+                className="bg-white h-full transition-all duration-300 rounded-full"
+                style={{
+                  width: `${Math.round(
+                    ((uploadQueue.completed + uploadQueue.failed) / uploadQueue.total) * 100
+                  )}%`,
+                }}
+              />
+            </div>
+
+            <div className="flex justify-between items-center text-[10px] text-zinc-500">
+              <span className="truncate max-w-[200px]">
+                {uploadQueue.currentFileNames.length > 0
+                  ? `Analizando: ${uploadQueue.currentFileNames.join(", ")}`
+                  : "Preparando imágenes..."}
+              </span>
+              <span className="shrink-0 text-zinc-400">
+                {uploadQueue.failed > 0
+                  ? `${uploadQueue.failed} fallida(s)`
+                  : "Máx 2 simultáneas"}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Barra de navegación inferior (Centrada, con Safe-Area móvil y área táctil extendida) */}
+      <nav className="fixed bottom-0 inset-x-0 mx-auto max-w-md w-full border-t border-zinc-900 bg-black/90 backdrop-blur-lg flex justify-around items-center px-4 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] z-40 shadow-2xl">
         <button
+          type="button"
           onClick={() => setTab("chat")}
-          className={`flex flex-col items-center text-xs transition-colors cursor-pointer py-1 ${
-            tab === "chat" ? "text-white font-semibold" : "text-zinc-500 hover:text-zinc-300"
+          className={`flex-1 flex flex-col items-center justify-center py-2 px-3 rounded-xl text-xs transition-all active:scale-95 cursor-pointer touch-manipulation min-h-[48px] ${
+            tab === "chat"
+              ? "text-white font-semibold bg-zinc-900/70 border border-zinc-800/80 shadow-xs"
+              : "text-zinc-500 hover:text-zinc-300"
           }`}
         >
           <Sparkles className="w-4 h-4 mb-1" />
-          Outfit
+          <span>Outfit</span>
         </button>
         <button
+          type="button"
           onClick={() => setTab("upload")}
-          className={`flex flex-col items-center text-xs transition-colors cursor-pointer py-1 ${
-            tab === "upload" ? "text-white font-semibold" : "text-zinc-500 hover:text-zinc-300"
+          className={`flex-1 flex flex-col items-center justify-center py-2 px-3 rounded-xl text-xs transition-all active:scale-95 cursor-pointer touch-manipulation min-h-[48px] ${
+            tab === "upload"
+              ? "text-white font-semibold bg-zinc-900/70 border border-zinc-800/80 shadow-xs"
+              : "text-zinc-500 hover:text-zinc-300"
           }`}
         >
           <Shirt className="w-4 h-4 mb-1" />
-          Armario
+          <span>
+            Armario {isInitialLoading ? "" : `(${inventory.length})`}
+          </span>
         </button>
       </nav>
     </main>

@@ -68,33 +68,70 @@ const garmentSchema: ResponseSchema = {
   ],
 };
 
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash";
+const GEMINI_MODELS = [
+  process.env.GEMINI_MODEL || "gemini-3.6-flash",
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
+];
 
 export async function analyzeGarmentImage(
   buffer: Buffer,
   mimeType?: string
 ): Promise<GarmentAnalysis> {
-  const model = genAI.getGenerativeModel({
-    model: GEMINI_MODEL,
-    generationConfig: {
-      responseMimeType: "application/json",
-      responseSchema: garmentSchema,
-      temperature: 0.1,
-    },
-  });
-
   const prompt = `Analizá la prenda de la imagen para un catálogo personal. Clasificá tipo, colores, nivel de formalidad (1: entrecasa a 5: gala), abrigo (1: calor extremo a 5: invierno polar) y corte/calce (regular, oversized, slim, relaxed).`;
 
-  const result = await model.generateContent([
-    prompt,
-    {
-      inlineData: {
-        data: buffer.toString("base64"),
-        mimeType: mimeType || "image/jpeg",
-      },
-    },
-  ]);
+  let lastError: unknown;
 
-  const text = result.response.text();
-  return JSON.parse(text) as GarmentAnalysis;
+  for (const modelName of GEMINI_MODELS) {
+    const model = genAI.getGenerativeModel({
+      model: modelName,
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: garmentSchema,
+        temperature: 0.1,
+      },
+    });
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const result = await model.generateContent([
+          prompt,
+          {
+            inlineData: {
+              data: buffer.toString("base64"),
+              mimeType: mimeType || "image/jpeg",
+            },
+          },
+        ]);
+
+        const text = result.response.text();
+        return JSON.parse(text) as GarmentAnalysis;
+      } catch (err: unknown) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTransient =
+          msg.includes("503") ||
+          msg.includes("429") ||
+          msg.includes("high demand") ||
+          msg.includes("quota") ||
+          msg.includes("ResourceExhausted") ||
+          msg.includes("Overloaded");
+
+        if (isTransient && attempt < 2) {
+          console.warn(
+            `[Gemini] ${modelName} con alta demanda o límite (intento ${attempt}/2). Reintentando en 1.5s...`
+          );
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+
+        console.warn(
+          `[Gemini] ${modelName} no disponible temporalmente. Probando siguiente modelo de respaldo...`
+        );
+        break; // Probar siguiente modelo en GEMINI_MODELS
+      }
+    }
+  }
+
+  throw lastError;
 }

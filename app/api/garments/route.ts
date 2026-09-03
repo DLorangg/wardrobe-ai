@@ -1,6 +1,24 @@
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase-admin";
 
+export async function GET() {
+  try {
+    const { data: garments, error } = await supabaseAdmin
+      .from("garments")
+      .select("*")
+      .order("created_at", { ascending: false });
+
+    if (error) throw error;
+
+    return NextResponse.json({ success: true, garments: garments || [] });
+  } catch (error: unknown) {
+    console.error("Error en GET /api/garments:", error);
+    const message =
+      error instanceof Error ? error.message : "Error al obtener inventario de prendas";
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
+}
+
 export async function PATCH(req: Request) {
   try {
     const body = await req.json().catch(() => ({}));
