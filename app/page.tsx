@@ -626,36 +626,16 @@ export default function Home() {
         throw new Error(data.error || "Error al consultar al asistente.");
       }
 
-      const responseText = data.text || "";
-
-      // Extraer bloque JSON de IDs si existe
-      const jsonMatch = responseText.match(/```json\s*([\s\S]*?)\s*```/);
-      if (jsonMatch) {
-        try {
-          const parsed = JSON.parse(jsonMatch[1]);
-          if (Array.isArray(parsed.selected_ids) && Array.isArray(data.garments)) {
-            const matched = data.garments.filter((g: Garment) =>
-              parsed.selected_ids.includes(g.id)
-            );
-            setSelectedGarments(matched);
-          }
-        } catch (parseErr) {
-          console.error("Error al parsear prendas seleccionadas:", parseErr);
-        }
-      }
-
-      // Limpieza exhaustiva de markdown residual y compresión de saltos de línea
-      const cleaned = responseText
-        .replace(/```json[\s\S]*?```/g, "")
-        .replace(/```[\s\S]*?```/g, "")
-        .replace(/^#{1,6}\s+/gm, "")
-        .replace(/\*\*([^*]+)\*\*/g, "$1")
-        .replace(/\*([^*]+)\*/g, "$1")
-        .replace(/^[-*•]\s+/gm, "")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
-
-      setChatResponse(cleaned);
+      const result = data as {
+        verdict?: string;
+        text?: string;
+        selected_ids?: string[];
+        garments: Garment[];
+      };
+      setChatResponse(result.verdict ?? result.text ?? "");
+      const ids = result.selected_ids ?? [];
+      const matched = result.garments.filter((g) => ids.includes(g.id));
+      setSelectedGarments(matched);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error al obtener recomendación.";
       setFeedback({ type: "error", message });

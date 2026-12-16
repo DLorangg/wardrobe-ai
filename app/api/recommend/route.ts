@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase-admin";
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { GoogleGenerativeAI, SchemaType } from "@google/generative-ai";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!);
 
@@ -25,7 +25,8 @@ export async function POST(req: Request) {
     if (error) throw error;
     if (!garments || garments.length === 0) {
       return NextResponse.json({
-        text: "Aún no tienes prendas limpias disponibles en tu armario. Podés subir prendas o marcarlas como limpias en la pestaña 'Armario'.",
+        verdict: "Aún no tienes prendas limpias disponibles en tu armario. Podés subir prendas o marcarlas como limpias en la pestaña 'Armario'.",
+        selected_ids: [],
         garments: [],
       });
     }
@@ -41,15 +42,9 @@ export async function POST(req: Request) {
 Inventario disponible (JSON):
 ${JSON.stringify(garments, null, 2)}
 
-FORMATO DE RESPUESTA OBLIGATORIO:
-- 1 oración directa diciendo por qué funciona la combinación para la ocasión.
-- 1 oración explicando cómo responde al clima y capas (layering).
-- PROHIBIDO: saludos, introducciones floridas, listas repetitivas con nombres de prendas, despedidas o texto de relleno.
-
-Al final, incluí SIEMPRE el bloque JSON con los IDs:
-\`\`\`json
-{ "selected_ids": ["id_1", "id_2", ...] }
-\`\`\``;
+REGLAS:
+- Elegí SOLO IDs presentes en el inventario.
+- PROHIBIDO: saludos, introducciones, listas de prendas, despedidas o relleno.`;
 
     let fullPrompt = `Consulta del usuario: ${prompt.trim()}`;
     if (weather && typeof weather === "string" && weather.trim()) {
@@ -62,16 +57,41 @@ Al final, incluí SIEMPRE el bloque JSON con los IDs:
       const model = genAI.getGenerativeModel({
         model: modelName,
         generationConfig: {
-          maxOutputTokens: 250,
-          temperature: 0.3,
+          maxOutputTokens: 1000,
+          temperature: 0.2,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: SchemaType.OBJECT,
+            properties: {
+              verdict: {
+                type: SchemaType.STRING,
+                description:
+                  "Explicación directa de 2 oraciones: por qué combinan las prendas y cómo resuelven la ocasión y el clima/capas. Sin introducciones ni texto de relleno.",
+              },
+              selected_ids: {
+                type: SchemaType.ARRAY,
+                items: { type: SchemaType.STRING },
+                description:
+                  "Array con los UUIDs exactos de las prendas elegidas del inventario.",
+              },
+            },
+            required: ["verdict", "selected_ids"],
+          },
         },
       });
 
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           const chat = await model.generateContent([systemPrompt, fullPrompt]);
-          const responseText = chat.response.text();
-          return NextResponse.json({ text: responseText, garments });
+          const parsed = JSON.parse(chat.response.text()) as {
+            verdict: string;
+            selected_ids: string[];
+          };
+          return NextResponse.json({
+            verdict: parsed.verdict,
+            selected_ids: parsed.selected_ids,
+            garments,
+          });
         } catch (err: unknown) {
           lastError = err;
           const msg = err instanceof Error ? err.message : String(err);
